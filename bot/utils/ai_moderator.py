@@ -47,10 +47,71 @@ AI_CANDIDATE_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
-# Per-(key_id, model) 429 cooldown & per-model 503 overload cooldown
+# Per-(key_id, model) 429 cooldown & per-model overload circuit breaker.
+# Overload (503 / timeout) is a model-wide condition on Google's side, so another key on the
+# same model rarely helps: we skip to the fallback model and pause the overloaded one with a
+# growing backoff (8s, 16s, 32s, max 60s) that resets on the first successful call.
 _slot_cooldown_until: dict[tuple[str, str], float] = {}
 _model_503_until: dict[str, float] = {}
+_model_fail_streak: dict[str, int] = {}
 _rr_index: int = 0
+
+_OVERLOAD_BASE_S = 8.0
+_OVERLOAD_MAX_S = 60.0
+_RETRY_IN_RE = re.compile(r"retry in (\d+(?:\.\d+)?)\s*s", re.IGNORECASE)
+
+
+def _is_rate_limited(exc: BaseException) -> bool:
+    msg = str(exc)
+    return "429" in msg or "too_many_requests" in msg.lower() or "RESOURCE_EXHAUSTED" in msg
+
+
+def _is_overloaded(exc: BaseException) -> bool:
+    if isinstance(exc, TimeoutError):  # asyncio.wait_for timeout (asyncio.TimeoutError on 3.11+)
+        return True
+    msg = str(exc).lower()
+    return any(s in msg for s in ("503", "service_unavailable", "high demand", "timed out", "deadline"))
+
+
+def _rate_limit_cooldown(exc: BaseException) -> float:
+    """Use Google's own 'retry in Ns' hint when present, else 25s."""
+    m = _RETRY_IN_RE.search(str(exc))
+    if not m:
+        return 25.0
+    return min(max(float(m.group(1)) + 1.0, 5.0), 120.0)
+
+
+def _mark_overloaded(breaker: str) -> float:
+    streak = _model_fail_streak.get(breaker, 0) + 1
+    _model_fail_streak[breaker] = streak
+    pause = min(_OVERLOAD_BASE_S * 2 ** (streak - 1), _OVERLOAD_MAX_S)
+    _model_503_until[breaker] = time.monotonic() + pause
+    return pause
+
+
+def _mark_healthy(breaker: str) -> None:
+    _model_fail_streak.pop(breaker, None)
+    _model_503_until.pop(breaker, None)
+
+
+def _classify_ai_failure(exc: BaseException, *, model: str, key_tag: str, slot: tuple[str, str], breaker: str) -> str:
+    """Update cooldown state for a failed Gemini call and return 'rate_limited' | 'overloaded' | 'error'."""
+    if _is_rate_limited(exc):
+        cooldown = _rate_limit_cooldown(exc)
+        _slot_cooldown_until[slot] = time.monotonic() + cooldown
+        logger.warning("Gemini %s (key ...%s) hit 429, cooling this key down %.0fs", model, key_tag, cooldown)
+        return "rate_limited"
+    if _is_overloaded(exc):
+        pause = _mark_overloaded(breaker)
+        logger.warning(
+            "Gemini %s overloaded (%s), pausing it %.0fs and trying fallback model",
+            breaker,
+            str(exc)[:120] or type(exc).__name__,
+            pause,
+        )
+        return "overloaded"
+    logger.warning("Gemini %s (key ...%s) call failed: %s", model, key_tag, str(exc)[:300])
+    return "error"
 
 MODERATION_SCHEMA = {
     "type": "object",
@@ -272,8 +333,6 @@ async def classify_with_ai(
         for model_name in AI_FALLBACK_MODELS:
             if _model_503_until.get(model_name, 0.0) > now:
                 continue
-            model_503_hits = 0
-            tried_keys = 0
             for api_key in rotated_keys:
                 key_tag = api_key[-6:]
                 slot = (key_tag, model_name)
@@ -281,7 +340,6 @@ async def classify_with_ai(
                     continue
                 client = _get_client(api_key)
                 req_inc += 1
-                tried_keys += 1
                 try:
                     interaction = await asyncio.wait_for(
                         client.aio.interactions.create(
@@ -307,40 +365,21 @@ async def classify_with_ai(
                     cat = str(parsed.get("category", "clean"))
                     conf_score = float(parsed.get("confidence", 0.0))
                     called = True
+                    _mark_healthy(model_name)
                     break
                 except Exception as exc:
-                    msg = str(exc)
-                    if "429" in msg or "too_many_requests" in msg or "RESOURCE_EXHAUSTED" in msg:
+                    kind = _classify_ai_failure(
+                        exc, model=model_name, key_tag=key_tag, slot=slot, breaker=model_name
+                    )
+                    if kind == "rate_limited":
                         rl_inc += 1
-                        _slot_cooldown_until[slot] = time.monotonic() + 25.0
-                        logger.warning(
-                            "Gemini %s (key ...%s) hit 429, cooling down 25s & trying next key/model",
-                            model_name,
-                            key_tag,
-                        )
-                        continue
-                    if "503" in msg or "service_unavailable" in msg:
-                        err_inc += 1
-                        model_503_hits += 1
-                        logger.warning(
-                            "Gemini %s (key ...%s) hit transient 503, retrying next slot",
-                            model_name,
-                            key_tag,
-                        )
-                        await asyncio.sleep(0.15)
                         continue
                     err_inc += 1
-                    logger.warning(
-                        "Gemini AI (%s, key ...%s) moderation skipped: %s",
-                        model_name,
-                        key_tag,
-                        exc,
-                    )
+                    if kind == "overloaded":
+                        break  # same model on another key would most likely fail too
                     continue
             if called:
                 break
-            if tried_keys > 0 and model_503_hits >= tried_keys:
-                _model_503_until[model_name] = time.monotonic() + 8.0
 
         if not called:
             if chat_id and (req_inc or rl_inc or err_inc):
@@ -581,6 +620,9 @@ async def _classify_media_with_ai(
         called = False
 
         for model_name in AI_FALLBACK_MODELS:
+            breaker = f"{model_name}:media"
+            if _model_503_until.get(breaker, 0.0) > now:
+                continue
             for api_key in rotated_keys:
                 key_tag = api_key[-6:]
                 slot = (key_tag, model_name)
@@ -616,15 +658,18 @@ async def _classify_media_with_ai(
                     cat = str(parsed.get("category", "clean"))
                     conf_score = float(parsed.get("confidence", 0.0))
                     called = True
+                    _mark_healthy(breaker)
                     break
                 except Exception as exc:
-                    msg = str(exc)
-                    if "429" in msg or "too_many_requests" in msg or "RESOURCE_EXHAUSTED" in msg:
+                    kind = _classify_ai_failure(
+                        exc, model=model_name, key_tag=key_tag, slot=slot, breaker=breaker
+                    )
+                    if kind == "rate_limited":
                         rl_inc += 1
-                        _slot_cooldown_until[slot] = time.monotonic() + 25.0
                         continue
                     err_inc += 1
-                    logger.warning("Gemini media AI (%s) skipped: %s", model_name, exc)
+                    if kind == "overloaded":
+                        break
                     continue
             if called:
                 break
