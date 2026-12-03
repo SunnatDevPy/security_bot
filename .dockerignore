@@ -1,0 +1,14 @@
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+.git/
+.idea/
+.vscode/
+__pycache__/
+**/__pycache__/
+*.pyc
+*.ps1
+TODO
+docker-compose.yml
