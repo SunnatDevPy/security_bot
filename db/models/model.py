@@ -209,6 +209,8 @@ class Group(Base, TimestampMixin):
     dm_warnings: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     ad_contact: Mapped[str | None] = mapped_column(String(128), nullable=True)
     check_admins: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    # Owner-only: send every deleted message of this group to the Owner's DM (batched)
+    log_deletions: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
     # Aggregate counters
     total_deleted: Mapped[int] = mapped_column(Integer, default=0, nullable=False)

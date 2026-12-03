@@ -503,9 +503,13 @@ async def cb_group_actions(call: CallbackQuery, bot: Bot, state: FSMContext):
             "ban_after_mutes",
             "dm_warnings",
             "check_admins",
+            "log_deletions",
         }
         if field_name not in allowed_fields:
             await call.answer()
+            return
+        if field_name == "log_deletions" and not is_owner(call.from_user.id):
+            await call.answer("🔒 Faqat bot egasi uchun", show_alert=True)
             return
         if field_name == "ai_enabled" and not group.ai_allowed:
             await call.answer("🔒 AI ruxsati yoqtirilmagan!", show_alert=True)

@@ -12,6 +12,7 @@ from aiogram.types import (
 )
 
 from bot.handlers import setup_routers
+from bot.utils import owner_log
 from config import conf
 from db import database
 
@@ -53,6 +54,7 @@ async def on_error(event: ErrorEvent) -> bool:
 
 
 async def on_shutdown(bot: Bot) -> None:
+    await owner_log.flush_deletions()
     await database.close()
 
 
@@ -72,6 +74,7 @@ async def main() -> None:
 
     session = AiohttpSession(timeout=20)
     bot = Bot(token=conf.bot.BOT_TOKEN, session=session)
+    owner_log.setup(bot)  # deletion log + error alerts to the Owner's DM
     await bot.delete_webhook(drop_pending_updates=True)
     await dp.start_polling(
         bot,

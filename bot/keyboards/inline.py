@@ -218,6 +218,15 @@ def group_settings_kb(
                 )
             )
 
+    # Owner-only: copy of every deleted message to the Owner's DM (batched, silent)
+    if viewer_is_owner:
+        kb.row(
+            InlineKeyboardButton(
+                text=f"📨 O'chirilganlar menga (DM): {_on_off(getattr(group, 'log_deletions', False))}",
+                callback_data=f"grp:toggle:{cid}:log_deletions:main",
+            )
+        )
+
     # 4. Stats, Penalties & Custom Words
     kb.row(
         InlineKeyboardButton(

@@ -15,6 +15,7 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 from google import genai
 from google.genai import types
 
+from bot.utils import owner_log
 from bot.utils.filters import (
     cyrillic_to_latin_uz,
     get_owner_contact_html,
@@ -100,6 +101,12 @@ def _classify_ai_failure(exc: BaseException, *, model: str, key_tag: str, slot: 
         cooldown = _rate_limit_cooldown(exc)
         _slot_cooldown_until[slot] = time.monotonic() + cooldown
         logger.warning("Gemini %s (key ...%s) hit 429, cooling this key down %.0fs", model, key_tag, cooldown)
+        owner_log.alert(
+            f"ai:429:{model}",
+            f"AI limiti tugadi (429): {model}",
+            f"Kalit ...{key_tag} {cooldown:.0f} soniya dam oladi, boshqa kalit/model sinaladi.\n"
+            f"{str(exc)[:300]}",
+        )
         return "rate_limited"
     if _is_overloaded(exc):
         pause = _mark_overloaded(breaker)
@@ -109,9 +116,21 @@ def _classify_ai_failure(exc: BaseException, *, model: str, key_tag: str, slot: 
             str(exc)[:120] or type(exc).__name__,
             pause,
         )
+        owner_log.alert(
+            f"ai:overload:{breaker}",
+            f"AI javob bermadi: {breaker}",
+            f"Model {pause:.0f} soniyaga chetlab o'tiladi, zaxira model ishlatiladi.\n"
+            f"{str(exc)[:300] or type(exc).__name__}",
+        )
         return "overloaded"
     logger.warning("Gemini %s (key ...%s) call failed: %s", model, key_tag, str(exc)[:300])
+    owner_log.alert(
+        f"ai:error:{model}:{type(exc).__name__}",
+        f"AI so'rovida xatolik: {model}",
+        f"Kalit ...{key_tag}\n{type(exc).__name__}: {str(exc)[:500]}",
+    )
     return "error"
+
 
 MODERATION_SCHEMA = {
     "type": "object",

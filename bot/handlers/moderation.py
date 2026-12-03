@@ -7,6 +7,7 @@ import time
 from aiogram import Bot, F, Router
 from aiogram.types import ChatPermissions, Message
 
+from bot.utils import owner_log
 from bot.utils.ai_moderator import classify_media_with_ai, classify_with_ai
 from bot.utils.filters import (
     check_flood,
@@ -376,6 +377,9 @@ async def moderate_channel_post(message: Message, bot: Bot):
         await message.delete()
     except Exception:
         return
+    owner_log.report_deletion(
+        message, group, cat, source="regex" if is_regex else "AI", is_edit=is_edit
+    )
     spawn(
         GroupDailyStat.record(
             chat.id, messages=0 if is_edit else 1, regex_caught=1 if is_regex else 0
@@ -431,6 +435,10 @@ async def moderate_group_message(message: Message, bot: Bot):
                 return_exceptions=True,
             )
             deleted_cnt = sum(1 for r in results if not isinstance(r, Exception))
+            if deleted_cnt:
+                owner_log.report_deletion(
+                    message, group, "flood", source="flood", count=deleted_cnt
+                )
 
             if not should_punish:
                 if deleted_cnt:
@@ -511,6 +519,9 @@ async def moderate_group_message(message: Message, bot: Bot):
         await message.delete()
     except Exception:
         return
+    owner_log.report_deletion(
+        message, group, cat, source="regex" if is_regex else "AI", is_edit=is_edit
+    )
 
     if message.media_group_id:
         _violating_albums[(chat.id, message.media_group_id)] = (cat, time.monotonic() + 30.0)
