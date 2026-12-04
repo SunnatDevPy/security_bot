@@ -661,6 +661,7 @@ def superadmin_menu_kb(
     global_flood_enabled: bool = False,
     perms: dict[str, bool] | None = None,
     is_owner_flag: bool = True,
+    alerts_enabled: bool = False,
 ) -> InlineKeyboardMarkup:
     p = perms or {}
     can_stats = is_owner_flag or p.get("view_stats", False)
@@ -703,6 +704,14 @@ def superadmin_menu_kb(
         mid_row.append(InlineKeyboardButton(text=flood_badge, callback_data="sa:toggle_flood"))
     if mid_row:
         kb.row(*mid_row)
+
+    if is_owner_flag:
+        kb.row(
+            InlineKeyboardButton(
+                text=f"⚠️ Xatolik xabarlari menga: {'✅ Yoqiq' if alerts_enabled else '❌ O`chiq'}",
+                callback_data="sa:toggle_alerts",
+            )
+        )
 
     row_bottom = []
     if can_keys:

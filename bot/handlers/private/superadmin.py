@@ -13,6 +13,7 @@ from bot.keyboards.inline import (
     sa_stats_kb,
     superadmin_menu_kb,
 )
+from bot.utils import owner_log
 from bot.utils.ai_moderator import AI_MODEL, get_active_gemini_keys
 from bot.utils.filters import (
     BASE_BAD_WORDS,
@@ -89,6 +90,10 @@ async def _sa_menu_payload(viewer_id: int):
     if owner_flag or perms.get("manage_ai_keys"):
         ai_lbl = f"✅ {len(ai_keys)} ta kalit faol" if ai_keys else "⚙️ Kalit kiritilmagan"
         lines.append(f"🤖 Gemini AI ({AI_MODEL}): <b>{ai_lbl}</b>")
+    if owner_flag:
+        lines.append(
+            f"⚠️ Xatolik xabarlari: <b>{'✅ Yoqiq' if owner_log.alerts_enabled() else '❌ O`chiq'}</b>"
+        )
     lines.append("\n👇 <i>Kerakli bo'limni tanlang:</i>")
 
     kb = superadmin_menu_kb(
@@ -98,6 +103,7 @@ async def _sa_menu_payload(viewer_id: int):
         g_flood,
         perms=perms,
         is_owner_flag=owner_flag,
+        alerts_enabled=owner_log.alerts_enabled(),
     )
     return "\n".join(lines), kb
 
@@ -127,6 +133,23 @@ async def cb_sa_toggle_flood(call: CallbackQuery):
         "✅ Global Anti-Flood yoqildi (guruhlar o'z sozlamasi bo'yicha ishlaydi)"
         if new_state
         else "❌ Global Anti-Flood barcha guruhlar uchun o'chirildi!"
+    )
+    text, kb = await _sa_menu_payload(call.from_user.id)
+    await call.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+
+
+@router.callback_query(F.data == "sa:toggle_alerts")
+async def cb_sa_toggle_alerts(call: CallbackQuery):
+    """Owner-only: switch bot / AI error alerts to the Owner's DM on or off."""
+    if not is_owner(call.from_user.id):
+        await call.answer("🔒 Faqat bot egasi uchun", show_alert=True)
+        return
+    new_state = not owner_log.alerts_enabled()
+    await owner_log.set_alerts_enabled(new_state)
+    await call.answer(
+        "✅ Bot va AI xatoliklari endi sizga yuboriladi"
+        if new_state
+        else "❌ Xatolik xabarlari o'chirildi"
     )
     text, kb = await _sa_menu_payload(call.from_user.id)
     await call.message.edit_text(text, reply_markup=kb, parse_mode="HTML")

@@ -17,7 +17,7 @@ from aiogram import Bot
 from aiogram.types import Message
 
 from config import conf
-from db.models.model import TASHKENT_TZ
+from db.models.model import TASHKENT_TZ, BotSetting
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +32,32 @@ _flush_task: asyncio.Task | None = None
 _alert_last: dict[str, float] = {}
 _alert_held: dict[str, int] = {}
 _tasks: set[asyncio.Task] = set()
+
+# Error alerts are opt-in: the Owner switches them on in the Super-Admin panel.
+ALERTS_SETTING_KEY = "OWNER_ERROR_ALERTS"
+_alerts_enabled = False
+
+
+async def load_settings() -> None:
+    """Reads the alert switch from the DB (called at startup)."""
+    global _alerts_enabled
+    try:
+        _alerts_enabled = (await BotSetting.get_value(ALERTS_SETTING_KEY)) == "1"
+    except Exception as exc:
+        logger.warning("Could not read %s: %s", ALERTS_SETTING_KEY, exc)
+        _alerts_enabled = False
+
+
+def alerts_enabled() -> bool:
+    return _alerts_enabled
+
+
+async def set_alerts_enabled(enabled: bool) -> None:
+    global _alerts_enabled
+    await BotSetting.set_value(ALERTS_SETTING_KEY, "1" if enabled else "0")
+    _alerts_enabled = enabled
+    _alert_last.clear()
+    _alert_held.clear()
 
 CATEGORY_LABELS = {
     "18plus": "🔞 18+",
@@ -197,7 +223,7 @@ async def flush_deletions() -> None:
 
 def alert(key: str, title: str, details: str = "") -> None:
     """Sends an error alert to the Owner, at most once per ALERT_WINDOW_S for the same `key`."""
-    if _bot is None or not conf.bot.OWNER_ID:
+    if not _alerts_enabled or _bot is None or not conf.bot.OWNER_ID:
         return
     now = time.monotonic()
     last = _alert_last.get(key)

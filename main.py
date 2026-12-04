@@ -21,6 +21,7 @@ logger = logging.getLogger("bot")
 
 async def on_startup(bot: Bot) -> None:
     await database.create_all()
+    await owner_log.load_settings()
 
     private_commands = [
         BotCommand(command="start", description="🏠 Asosiy boshqaruv paneli"),
