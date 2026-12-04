@@ -101,12 +101,6 @@ def _classify_ai_failure(exc: BaseException, *, model: str, key_tag: str, slot: 
         cooldown = _rate_limit_cooldown(exc)
         _slot_cooldown_until[slot] = time.monotonic() + cooldown
         logger.warning("Gemini %s (key ...%s) hit 429, cooling this key down %.0fs", model, key_tag, cooldown)
-        owner_log.alert(
-            f"ai:429:{model}",
-            f"AI limiti tugadi (429): {model}",
-            f"Kalit ...{key_tag} {cooldown:.0f} soniya dam oladi, boshqa kalit/model sinaladi.\n"
-            f"{str(exc)[:300]}",
-        )
         return "rate_limited"
     if _is_overloaded(exc):
         pause = _mark_overloaded(breaker)
@@ -116,12 +110,6 @@ def _classify_ai_failure(exc: BaseException, *, model: str, key_tag: str, slot: 
             str(exc)[:120] or type(exc).__name__,
             pause,
         )
-        owner_log.alert(
-            f"ai:overload:{breaker}",
-            f"AI javob bermadi: {breaker}",
-            f"Model {pause:.0f} soniyaga chetlab o'tiladi, zaxira model ishlatiladi.\n"
-            f"{str(exc)[:300] or type(exc).__name__}",
-        )
         return "overloaded"
     logger.warning("Gemini %s (key ...%s) call failed: %s", model, key_tag, str(exc)[:300])
     owner_log.alert(
@@ -130,6 +118,16 @@ def _classify_ai_failure(exc: BaseException, *, model: str, key_tag: str, slot: 
         f"Kalit ...{key_tag}\n{type(exc).__name__}: {str(exc)[:500]}",
     )
     return "error"
+
+
+def _alert_unchecked(kind: str, chat_id, req: int, rl: int, err: int, last_err: str) -> None:
+    """Alert only when no model answered, i.e. the message was checked by regex alone."""
+    owner_log.alert(
+        f"ai:unchecked:{kind}",
+        f"AI {kind} xabarni tekshira olmadi — faqat regex bilan tekshirildi",
+        f"Guruh: {chat_id}\nSo'rovlar: {req}, limit (429): {rl}, xato/timeout: {err}\n"
+        f"Oxirgi sabab: {last_err}",
+    )
 
 
 MODERATION_SCHEMA = {
@@ -348,6 +346,7 @@ async def classify_with_ai(
         cat, conf_score = "clean", 0.0
         now = time.monotonic()
         called = False
+        last_err = "barcha modellar vaqtincha to'xtatilgan (oldingi xatolardan keyin)"
 
         for model_name in AI_FALLBACK_MODELS:
             if _model_503_until.get(model_name, 0.0) > now:
@@ -387,6 +386,7 @@ async def classify_with_ai(
                     _mark_healthy(model_name)
                     break
                 except Exception as exc:
+                    last_err = f"{model_name}: {str(exc)[:160] or type(exc).__name__}"
                     kind = _classify_ai_failure(
                         exc, model=model_name, key_tag=key_tag, slot=slot, breaker=model_name
                     )
@@ -401,6 +401,7 @@ async def classify_with_ai(
                 break
 
         if not called:
+            _alert_unchecked("matn", chat_id, req_inc, rl_inc, err_inc, last_err)
             if chat_id and (req_inc or rl_inc or err_inc):
                 await GroupDailyStat.record(
                     chat_id, ai_requests=req_inc, ai_429=rl_inc, ai_errors=err_inc
@@ -637,6 +638,7 @@ async def _classify_media_with_ai(
 
         cat, conf_score = "clean", 0.0
         called = False
+        last_err = "barcha modellar vaqtincha to'xtatilgan (oldingi xatolardan keyin)"
 
         for model_name in AI_FALLBACK_MODELS:
             breaker = f"{model_name}:media"
@@ -680,6 +682,7 @@ async def _classify_media_with_ai(
                     _mark_healthy(breaker)
                     break
                 except Exception as exc:
+                    last_err = f"{model_name}: {str(exc)[:160] or type(exc).__name__}"
                     kind = _classify_ai_failure(
                         exc, model=model_name, key_tag=key_tag, slot=slot, breaker=breaker
                     )
@@ -694,6 +697,7 @@ async def _classify_media_with_ai(
                 break
 
         if not called:
+            _alert_unchecked("media", chat_id, req_inc, rl_inc, err_inc, last_err)
             if chat_id and (req_inc or rl_inc or err_inc):
                 await GroupDailyStat.record(
                     chat_id, ai_requests=req_inc, ai_429=rl_inc, ai_errors=err_inc

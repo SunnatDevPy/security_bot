@@ -216,11 +216,30 @@ def alert(key: str, title: str, details: str = "") -> None:
     _run(_send(text, silent=False))
 
 
+# aiogram logs every failed getUpdates at ERROR and retries a second later; a single
+# "connection reset" is normal network noise. Alert only when it keeps failing.
+POLLING_FAILS_TO_ALERT = 3
+POLLING_FAIL_WINDOW_S = 300.0
+_polling_fail_times: list[float] = []
+
+
+def _is_polling_blip(record: logging.LogRecord) -> bool:
+    """True for a transient getUpdates failure that should not alert (yet)."""
+    if record.name != "aiogram.dispatcher" or not str(record.msg).startswith("Failed to fetch updates"):
+        return False
+    now = time.monotonic()
+    _polling_fail_times[:] = [t for t in _polling_fail_times if now - t < POLLING_FAIL_WINDOW_S]
+    _polling_fail_times.append(now)
+    return len(_polling_fail_times) < POLLING_FAILS_TO_ALERT
+
+
 class _OwnerAlertHandler(logging.Handler):
     """Forwards ERROR-level log records (unhandled handler errors, failed DB writes, ...)."""
 
     def emit(self, record: logging.LogRecord) -> None:
         if record.name == logger.name:
+            return
+        if _is_polling_blip(record):
             return
         try:
             details = record.getMessage()
