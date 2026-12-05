@@ -9,6 +9,7 @@ from sqlalchemy import (
     Integer,
     String,
     UniqueConstraint,
+    case,
     delete,
     func,
     or_,
@@ -468,33 +469,41 @@ class GroupWarning(Base, TimestampMixin):
         username: str | None = None,
         reason: str | None = None,
     ) -> tuple[int, int]:
-        """Returns (current_warn_count, current_mute_count)."""
-        async with db.session() as session:
-            res = await session.execute(
-                select(cls).where(cls.chat_id == chat_id, cls.user_id == user_id)
+        """Returns (current_warn_count, current_mute_count).
+
+        One atomic INSERT ... ON CONFLICT (chat_id, user_id) DO UPDATE: several violations
+        from the same user arriving at once (a burst of ads) used to race on a
+        select-then-insert, hit uq_group_warn and lose counts."""
+        new_count = cls.count + delta
+        set_: dict = {
+            "count": case((new_count < 0, 0), else_=new_count),
+            "updated_at": func.now(),
+        }
+        if full_name:
+            set_["full_name"] = full_name
+        if username is not None:
+            set_["username"] = username
+        if reason:
+            set_["last_reason"] = reason
+        stmt = (
+            _dialect_insert(cls)
+            .values(
+                chat_id=chat_id,
+                user_id=user_id,
+                full_name=full_name,
+                username=username,
+                count=max(0, delta),
+                mute_count=0,
+                is_banned=False,
+                last_reason=reason,
             )
-            row = res.scalar_one_or_none()
-            if row is None:
-                row = cls(
-                    chat_id=chat_id,
-                    user_id=user_id,
-                    full_name=full_name,
-                    username=username,
-                    count=max(0, delta),
-                    mute_count=0,
-                    last_reason=reason,
-                )
-                session.add(row)
-            else:
-                row.count = max(0, row.count + delta)
-                if full_name:
-                    row.full_name = full_name
-                if username is not None:
-                    row.username = username
-                if reason:
-                    row.last_reason = reason
+            .on_conflict_do_update(index_elements=["chat_id", "user_id"], set_=set_)
+            .returning(cls.count, cls.mute_count)
+        )
+        async with db.session() as session:
+            count, mute_count = (await session.execute(stmt)).one()
             await session.commit()
-            return row.count, row.mute_count
+            return int(count), int(mute_count)
 
     @classmethod
     async def register_mute_strike(
