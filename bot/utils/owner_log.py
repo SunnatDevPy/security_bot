@@ -221,9 +221,10 @@ async def flush_deletions() -> None:
 # ---------------------------------------------------------------- error alerts
 
 
-def alert(key: str, title: str, details: str = "") -> None:
-    """Sends an error alert to the Owner, at most once per ALERT_WINDOW_S for the same `key`."""
-    if not _alerts_enabled or _bot is None or not conf.bot.OWNER_ID:
+def alert(key: str, title: str, details: str = "", *, critical: bool = False) -> None:
+    """Sends an error alert to the Owner, at most once per ALERT_WINDOW_S for the same `key`.
+    When `critical=True` (e.g. dead API key or all keys out of quota), delivers even if general alerts are off."""
+    if (not _alerts_enabled and not critical) or _bot is None or not conf.bot.OWNER_ID:
         return
     now = time.monotonic()
     last = _alert_last.get(key)

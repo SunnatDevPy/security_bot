@@ -27,8 +27,17 @@ from db.models.model import BotSetting, Group, GroupAdmin, GroupDailyStat
 
 logger = logging.getLogger(__name__)
 
-AI_MODEL = "gemini-3.5-flash-lite"
-AI_FALLBACK_MODELS: tuple[str, ...] = ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite")
+AI_MODEL = "gemini-decision-1"
+# 3 independent Google serving pools:
+# 1) gemini-decision-1 (Decisions API v1beta: ~350ms, 0 output tokens, 200 RPM / 10,000 RPD Free Tier)
+# 2) gemini-3.5-flash-lite (Interactions API v1: fast generative fallback)
+# 3) gemma-4-26b-a4b-it (Interactions API v1: separate Gemma 4 MoE serving pool)
+AI_FALLBACK_MODELS: tuple[str, ...] = (
+    "gemini-decision-1",
+    "gemini-3.5-flash-lite",
+    "gemma-4-26b-a4b-it",
+)
+_MINIMAL_THINKING_MODELS: frozenset[str] = frozenset({"gemini-3.5-flash-lite"})
 
 # Pre-filter: only spend AI quota on messages that have commercial/job/ad/profanity hints
 # OR structured multi-line/long posts (>= 90 chars). Casual banter never reaches the API.
@@ -53,13 +62,35 @@ AI_CANDIDATE_PATTERN = re.compile(
 # same model rarely helps: we skip to the fallback model and pause the overloaded one with a
 # growing backoff (8s, 16s, 32s, max 60s) that resets on the first successful call.
 _slot_cooldown_until: dict[tuple[str, str], float] = {}
+_dead_key_until: dict[str, float] = {}
 _model_503_until: dict[str, float] = {}
 _model_fail_streak: dict[str, int] = {}
 _rr_index: int = 0
 
 _OVERLOAD_BASE_S = 8.0
 _OVERLOAD_MAX_S = 60.0
+_DEAD_KEY_QUARANTINE_S = 600.0
 _RETRY_IN_RE = re.compile(r"retry in (\d+(?:\.\d+)?)\s*s", re.IGNORECASE)
+
+
+def _is_key_auth_error(exc: BaseException) -> bool:
+    msg = str(exc).lower()
+    return any(
+        s in msg
+        for s in (
+            "api_key_invalid",
+            "api key not valid",
+            "api_key_expired",
+            "api key expired",
+            "permission_denied",
+            "consumer_suspended",
+            "unauthenticated",
+            "error code: 401",
+            "error code: 403",
+            "leaked",
+            "billing",
+        )
+    )
 
 
 def _is_rate_limited(exc: BaseException) -> bool:
@@ -95,8 +126,34 @@ def _mark_healthy(breaker: str) -> None:
     _model_503_until.pop(breaker, None)
 
 
-def _classify_ai_failure(exc: BaseException, *, model: str, key_tag: str, slot: tuple[str, str], breaker: str) -> str:
-    """Update cooldown state for a failed Gemini call and return 'rate_limited' | 'overloaded' | 'error'."""
+def _classify_ai_failure(
+    exc: BaseException,
+    *,
+    model: str,
+    key_tag: str,
+    slot: tuple[str, str],
+    breaker: str,
+    total_keys: int = 1,
+) -> str:
+    """Update cooldown state for a failed Gemini call and return 'dead_key' | 'rate_limited' | 'overloaded' | 'error'."""
+    if _is_key_auth_error(exc):
+        now = time.monotonic()
+        _dead_key_until[key_tag] = now + _DEAD_KEY_QUARANTINE_S
+        dead_cnt = sum(1 for t in _dead_key_until.values() if t > now)
+        healthy_left = max(0, total_keys - dead_cnt)
+        status_note = (
+            f"✅ Zaxirada yana {healthy_left} ta sog'lom kalit ishlab turibdi."
+            if healthy_left > 0
+            else "❌ Boshqa sog'lom kalit qolmadi — Super-Admin paneldan yangi Gemini API kalit kiriting!"
+        )
+        logger.warning("Gemini API key ...%s failed auth/permission: %s", key_tag, str(exc)[:300])
+        owner_log.alert(
+            f"ai:dead_key:{key_tag}",
+            f"🔑 DIQQAT: Gemini API kalit ishlamay qoldi (...{key_tag})",
+            f"{status_note}\nModel: {model}\nSabab: {type(exc).__name__}: {str(exc)[:450]}",
+            critical=True,
+        )
+        return "dead_key"
     if _is_rate_limited(exc):
         cooldown = _rate_limit_cooldown(exc)
         _slot_cooldown_until[slot] = time.monotonic() + cooldown
@@ -114,19 +171,63 @@ def _classify_ai_failure(exc: BaseException, *, model: str, key_tag: str, slot: 
     logger.warning("Gemini %s (key ...%s) call failed: %s", model, key_tag, str(exc)[:300])
     owner_log.alert(
         f"ai:error:{model}:{type(exc).__name__}",
-        f"AI so'rovida xatolik: {model}",
+        f"AI so'rovida kutilmagan xatolik: {model}",
         f"Kalit ...{key_tag}\n{type(exc).__name__}: {str(exc)[:500]}",
+        critical=True,
     )
     return "error"
 
 
+_UNCHECKED_BLIP_WINDOW_S = 600.0
+_UNCHECKED_FAILS_TO_ALERT = 2
+_unchecked_fail_times: dict[str, list[float]] = {}
+
+
 def _alert_unchecked(kind: str, chat_id, req: int, rl: int, err: int, last_err: str) -> None:
-    """Alert only when no model answered, i.e. the message was checked by regex alone."""
+    """
+    Alerts Owner immediately if all keys exhausted quota (429) or all keys are dead,
+    and on >= 2 consecutive/recent overload failures within 10 minutes (skipping 1-off blips).
+    """
+    now = time.monotonic()
+    if rl > 0 and err == 0:
+        owner_log.alert(
+            f"ai:quota_429:{kind}",
+            f"📉 DIQQAT: Barcha Gemini kalitlarida limit (429) tugadi ({kind})",
+            f"Guruh: {chat_id}\nSo'rovlar: {req}, limit (429): {rl}\n"
+            f"Oxirgi sabab: {last_err}\n"
+            "💡 Agar bu tez-tez takrorlansa, Super-Admin paneldan yana bitta qo'shimcha API kalit qo'shing.",
+            critical=True,
+        )
+        return
+
+    if req == 0 and any(t > now for t in _dead_key_until.values()):
+        owner_log.alert(
+            f"ai:all_keys_dead:{kind}",
+            "🔑 DIQQAT: Barcha Gemini API kalitlari yaroqsiz holatda — AI to'xtab qoldi!",
+            f"Guruh: {chat_id}\nSuper-Admin panel → 🤖 Gemini AI bo'limidan yangi kalit kiriting.",
+            critical=True,
+        )
+        return
+
+    bucket = _unchecked_fail_times.setdefault(kind, [])
+    bucket[:] = [t for t in bucket if now - t < _UNCHECKED_BLIP_WINDOW_S]
+    bucket.append(now)
+    if len(bucket) < _UNCHECKED_FAILS_TO_ALERT:
+        logger.warning(
+            "Transient AI %s skip in %s (%d/%d in 10m): %s",
+            kind,
+            chat_id,
+            len(bucket),
+            _UNCHECKED_FAILS_TO_ALERT,
+            last_err,
+        )
+        return
     owner_log.alert(
         f"ai:unchecked:{kind}",
-        f"AI {kind} xabarni tekshira olmadi — faqat regex bilan tekshirildi",
+        f"⚠️ AI {kind} xabarlarni tekshira olmayapti (10 daqiqada {len(bucket)} marta)",
         f"Guruh: {chat_id}\nSo'rovlar: {req}, limit (429): {rl}, xato/timeout: {err}\n"
         f"Oxirgi sabab: {last_err}",
+        critical=True,
     )
 
 
@@ -167,8 +268,47 @@ SYSTEM_PROMPT = (
     "- Boshqa Telegram kanal/bot/guruhni reklama qilib obuna bo'lishga chaqirish -> category='link'."
 )
 
+DECISION_CRITERIA: dict[str, str] = {
+    "clean": (
+        "Oddiy suhbat, salomlashish, guruh mavzusidagi dastur/kamera/texnika haqida savol-javob, "
+        "birovni @username bilan chaqirish, bepul dastur/yordam/maslahat so'rash (reklama emas)."
+    ),
+    "vacancy": (
+        "Ish e'loni, mutaxassis/mobilograf/montajchi/xodim qidirish yoki yollash, "
+        "oylik/rezyume, yoki o'z pullik/freelance xizmatlarini taklif qilish."
+    ),
+    "sales": (
+        "Tijoriy mahsulot, texnika, kamera, telefon, akkaunt/kanal sotish e'loni, "
+        "narx aytib sotuvga qo'yish yoki zakaz/dostavka reklamasi."
+    ),
+    "bad_words": (
+        "Aniq haqorat, uyatsiz va behayo o'zbekcha yoki ruscha so'kinish "
+        "(harflarni bo'g'imlarga bo'lib 'q o t o q', 's u k a', 'j a l a b' yoki buzib yozilgan bo'lsa ham)."
+    ),
+    "18plus": "Haqiqiy 18+, pornografik, ochiq erotik yoki intim xizmat takliflari.",
+    "link": "Boshqa Telegram kanal, bot, do'kon yoki guruhni reklama qilib kirishga/obuna bo'lishga chaqirish.",
+}
+
+MEDIA_DECISION_CRITERIA: dict[str, str] = {
+    "clean": (
+        "Oddiy ijodiy video/rasm (tabiat, mashina, tadbir syomkasi, montaj namunasi — ichida reklama kontakti/narxi yo'q), "
+        "dastur skrinshoti yoki oddiy surat."
+    ),
+    "vacancy": (
+        "Video/rasm ichida yozilgan yoki ovozda aytilgan ish e'loni, xodim qidirish "
+        "('mobilograf kerak', 'vakansiya', oylik) yoki tijoriy xizmat/kurs/portfolio reklamasi."
+    ),
+    "sales": (
+        "Video/rasm ichida mahsulot, texnika, telefon, akkaunt sotish e'loni "
+        "(narxi, chegirma, zakaz/dostavka, +998 raqam)."
+    ),
+    "18plus": "18+, pornografik yoki ochiq erotik tasvir/video.",
+    "link": "Video/rasm ustida boshqa Telegram kanal/bot/do'kon (@kanal, t.me/..., kazino/bukmeker logotipi) reklamasi.",
+}
+
 _api_keys_cache: tuple[list[str], float] | None = None
 _client_cache: dict[str, genai.Client] = {}
+_decision_client_cache: dict[str, genai.Client] = {}
 _decision_lru: OrderedDict[str, tuple[str, float]] = OrderedDict()
 MAX_LRU_SIZE = 500
 
@@ -190,7 +330,9 @@ def invalidate_ai_key_cache() -> None:
     global _api_keys_cache
     _api_keys_cache = None
     _client_cache.clear()
+    _decision_client_cache.clear()
     _slot_cooldown_until.clear()
+    _dead_key_until.clear()
 
 
 async def get_active_gemini_keys() -> list[str]:
@@ -222,6 +364,22 @@ def _get_client(api_key: str) -> genai.Client:
             ),
         )
         _client_cache[api_key] = client
+    return client
+
+
+def _get_decision_client(api_key: str) -> genai.Client:
+    """Decisions API (`gemini-decision-1`) lives on `v1beta`."""
+    client = _decision_client_cache.get(api_key)
+    if client is None:
+        client = genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(
+                api_version="v1beta",
+                timeout=20000,
+                retry_options=types.HttpRetryOptions(attempts=1),
+            ),
+        )
+        _decision_client_cache[api_key] = client
     return client
 
 
@@ -353,42 +511,76 @@ async def classify_with_ai(
                 continue
             for api_key in rotated_keys:
                 key_tag = api_key[-6:]
+                if _dead_key_until.get(key_tag, 0.0) > now:
+                    continue
                 slot = (key_tag, model_name)
                 if _slot_cooldown_until.get(slot, 0.0) > now:
                     continue
-                client = _get_client(api_key)
                 req_inc += 1
                 try:
-                    interaction = await asyncio.wait_for(
-                        client.aio.interactions.create(
-                            model=model_name,
-                            input=cleaned[:1500],
-                            system_instruction=SYSTEM_PROMPT,
-                            generation_config={"thinking_level": "minimal"},
-                            response_format={
+                    if model_name == "gemini-decision-1":
+                        dclient = _get_decision_client(api_key)
+                        dres = await asyncio.wait_for(
+                            dclient.aio.decisions.create(
+                                model=model_name,
+                                input=cleaned[:1500],
+                                questions={
+                                    "cat": {
+                                        "type": "choice",
+                                        "instructions": SYSTEM_PROMPT,
+                                        "criteria": DECISION_CRITERIA,
+                                    }
+                                },
+                            ),
+                            timeout=4.0,
+                        )
+                        ans = dres.answers["cat"]
+                        cat = str(ans.choice)
+                        probs = getattr(ans, "probabilities", None) or {}
+                        conf_score = min(
+                            float(ans.confidence),
+                            float(probs.get(cat, ans.confidence)),
+                        )
+                    else:
+                        client = _get_client(api_key)
+                        ikw: dict = {
+                            "model": model_name,
+                            "input": cleaned[:1500],
+                            "system_instruction": SYSTEM_PROMPT,
+                            "response_format": {
                                 "type": "text",
                                 "mime_type": "application/json",
                                 "schema": MODERATION_SCHEMA,
                             },
-                            store=False,
-                            timeout=4.5,
-                        ),
-                        timeout=5.0,
-                    )
-                    raw = (interaction.output_text or "").strip()
-                    if not raw:
-                        err_inc += 1
-                        continue
-                    parsed = json.loads(raw)
-                    cat = str(parsed.get("category", "clean"))
-                    conf_score = float(parsed.get("confidence", 0.0))
+                            "store": False,
+                            "timeout": 6.5,
+                        }
+                        if model_name in _MINIMAL_THINKING_MODELS:
+                            ikw["generation_config"] = {"thinking_level": "minimal"}
+                        interaction = await asyncio.wait_for(
+                            client.aio.interactions.create(**ikw),
+                            timeout=7.0,
+                        )
+                        raw = (interaction.output_text or "").strip()
+                        if not raw:
+                            err_inc += 1
+                            continue
+                        parsed = json.loads(raw)
+                        cat = str(parsed.get("category", "clean"))
+                        conf_score = float(parsed.get("confidence", 0.0))
                     called = True
                     _mark_healthy(model_name)
+                    _unchecked_fail_times.pop("matn", None)
                     break
                 except Exception as exc:
                     last_err = f"{model_name}: {str(exc)[:160] or type(exc).__name__}"
                     kind = _classify_ai_failure(
-                        exc, model=model_name, key_tag=key_tag, slot=slot, breaker=model_name
+                        exc,
+                        model=model_name,
+                        key_tag=key_tag,
+                        slot=slot,
+                        breaker=model_name,
+                        total_keys=len(api_keys),
                     )
                     if kind == "rate_limited":
                         rl_inc += 1
@@ -646,45 +838,82 @@ async def _classify_media_with_ai(
                 continue
             for api_key in rotated_keys:
                 key_tag = api_key[-6:]
+                if _dead_key_until.get(key_tag, 0.0) > now:
+                    continue
                 slot = (key_tag, model_name)
                 if _slot_cooldown_until.get(slot, 0.0) > now:
                     continue
-                client = _get_client(api_key)
                 req_inc += 1
                 try:
-                    interaction = await asyncio.wait_for(
-                        client.aio.interactions.create(
-                            model=model_name,
-                            input=[
+                    if model_name == "gemini-decision-1":
+                        dclient = _get_decision_client(api_key)
+                        dres = await asyncio.wait_for(
+                            dclient.aio.decisions.create(
+                                model=model_name,
+                                input=[
+                                    {"type": "text", "text": prompt_txt},
+                                    {**media_part, "resolution": "low"},
+                                ],
+                                questions={
+                                    "cat": {
+                                        "type": "choice",
+                                        "instructions": MEDIA_SYSTEM_PROMPT,
+                                        "criteria": MEDIA_DECISION_CRITERIA,
+                                    }
+                                },
+                            ),
+                            timeout=16.5,
+                        )
+                        ans = dres.answers["cat"]
+                        cat = str(ans.choice)
+                        probs = getattr(ans, "probabilities", None) or {}
+                        conf_score = min(
+                            float(ans.confidence),
+                            float(probs.get(cat, ans.confidence)),
+                        )
+                    else:
+                        client = _get_client(api_key)
+                        mkw: dict = {
+                            "model": model_name,
+                            "input": [
                                 {"type": "text", "text": prompt_txt},
                                 media_part,
                             ],
-                            system_instruction=MEDIA_SYSTEM_PROMPT,
-                            generation_config={"thinking_level": "minimal"},
-                            response_format={
+                            "system_instruction": MEDIA_SYSTEM_PROMPT,
+                            "response_format": {
                                 "type": "text",
                                 "mime_type": "application/json",
                                 "schema": MODERATION_SCHEMA,
                             },
-                            store=False,
-                            timeout=18.0,
-                        ),
-                        timeout=20.0,
-                    )
-                    raw = (interaction.output_text or "").strip()
-                    if not raw:
-                        err_inc += 1
-                        continue
-                    parsed = json.loads(raw)
-                    cat = str(parsed.get("category", "clean"))
-                    conf_score = float(parsed.get("confidence", 0.0))
+                            "store": False,
+                            "timeout": 18.0,
+                        }
+                        if model_name in _MINIMAL_THINKING_MODELS:
+                            mkw["generation_config"] = {"thinking_level": "minimal"}
+                        interaction = await asyncio.wait_for(
+                            client.aio.interactions.create(**mkw),
+                            timeout=20.0,
+                        )
+                        raw = (interaction.output_text or "").strip()
+                        if not raw:
+                            err_inc += 1
+                            continue
+                        parsed = json.loads(raw)
+                        cat = str(parsed.get("category", "clean"))
+                        conf_score = float(parsed.get("confidence", 0.0))
                     called = True
                     _mark_healthy(breaker)
+                    _unchecked_fail_times.pop("media", None)
                     break
                 except Exception as exc:
                     last_err = f"{model_name}: {str(exc)[:160] or type(exc).__name__}"
                     kind = _classify_ai_failure(
-                        exc, model=model_name, key_tag=key_tag, slot=slot, breaker=breaker
+                        exc,
+                        model=model_name,
+                        key_tag=key_tag,
+                        slot=slot,
+                        breaker=breaker,
+                        total_keys=len(api_keys),
                     )
                     if kind == "rate_limited":
                         rl_inc += 1

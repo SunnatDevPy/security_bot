@@ -214,9 +214,19 @@ _SERVICE_NOUN = (
     r"sayt|veb\s*sayt|bot|slayd|prezentatsiya|animatsiya|vfx)"
 )
 _OFFER_FOR_YOU = (
-    r"(?:[qk]ilib\s+ber\w*|[qk]ib\s+ber\w*|[qk]b\s+ber\w*|[qk]ber\w*|"
-    r"tayyorlab\s+ber\w*|yasab\s+ber\w*|t[ao][xh]lab\s+ber\w*|"
-    r"yozib\s+ber\w*|chizib\s+ber\w*|[qk]ilamiz|[qk]lamiz)"
+    r"(?:[qk]ilib\s+ber(?:aman|amiz|amn|amz|voman|vomman)|"
+    r"[qk]ib\s+ber(?:aman|amiz|amn|amz)|"
+    r"[qk]b\s+ber(?:aman|amiz|amn|amz)|"
+    r"[qk]ber(?:aman|amiz|amn|amz)|"
+    r"tayyorlab\s+ber(?:aman|amiz|amn|amz)|"
+    r"yasab\s+ber(?:aman|amiz|amn|amz)|"
+    r"t[ao][xh]lab\s+ber(?:aman|amiz|amn|amz)|"
+    r"yozib\s+ber(?:aman|amiz|amn|amz)|"
+    r"chizib\s+ber(?:aman|amiz|amn|amz))"
+)
+_NON_HIRING_BRIDGE = (
+    r"(?!.*\b(?:uchun|bo'?lish\w*|bolish\w*|sifatida|qanaqa|qaysi|qanday|nima\w*|"
+    r"telefon\w*|kamera\w*|dastur\w*|programma\w*|kurs\w*|chiroq\w*|mikrofon\w*|noutbuk\w*|ilova\w*)\b)"
 )
 
 VACANCY_PATTERN = re.compile(
@@ -225,8 +235,8 @@ VACANCY_PATTERN = re.compile(
     r"ishga\s+taklif|"
     r"ishga\s+[qk]abul|"
     rf"(?<!\w)ish\s+(?:{_NEED_WORD}|bormi|[qk]idir\w*|izlay\w*)(?!\w){_NOT_NEGATED}|"
-    rf"(?<!\w){_JOB_ROLE}(?!\w)(?:[^\n.!?]{{0,45}}?)\b(?:{_NEED_WORD}|bormi|[qk]idir\w*|izlay\w*|olamiz|[qk]abul)(?!\w){_NOT_NEGATED}|"
-    rf"(?<!\w)(?:{_NEED_WORD}|izlay\w*|[qk]idir\w*)\s+(?:\S+\s+){{0,3}}{_JOB_ROLE}(?!\w)|"
+    rf"(?<!\w){_JOB_ROLE}(?!\w)(?=(?:[^\n.!?]{{0,35}}?)\b(?:{_NEED_WORD}|bormi|[qk]idir\w*|izlay\w*|olamiz|[qk]abul)(?!\w){_NOT_NEGATED}){_NON_HIRING_BRIDGE}(?:[^\n.!?]{{0,35}}?)\b(?:{_NEED_WORD}|bormi|[qk]idir\w*|izlay\w*|olamiz|[qk]abul)(?!\w){_NOT_NEGATED}|"
+    rf"(?<!\w)(?:{_NEED_WORD}|izlay\w*|[qk]idir\w*)\s+(?:\S+\s+){{0,2}}{_JOB_ROLE}(?!\w)|"
     r"uydan\s+(?:turib\s+)?ishlash|"
     r"onlayn\s+ish\b|"
     r"online\s+ish\b|"
@@ -239,16 +249,16 @@ VACANCY_PATTERN = re.compile(
     r"yuritib\s+ber(?:aman|amiz)|"
     r"upakovka\s+bilan\s+yurit|"
     rf"(?<!\w){_SERVICE_NOUN}\s+(?:(?:va|[hx]amda|arzon|sifatli|tez|onlayn|online|professional)\s+){{0,3}}{_OFFER_FOR_YOU}(?!\w)|"
-    rf"(?<!\w)(?:arzon|sifatli|pullik|zakazga|buyurtmaga)\s+(?:\S+\s+){{0,2}}{_SERVICE_NOUN}\s+[qk]i?laman(?!\w)|"
-    rf"(?<!\w){_SERVICE_NOUN}\s+(?:arzon|sifatli|tez|pullik|zakazga)\s+[qk]i?laman(?!\w)|"
-    rf"(?<!\w){_SERVICE_NOUN}\s+[qk]laman(?!\w)|"
-    rf"(?<!\w){_SERVICE_NOUN}\s+[qk]ilaman\b(?=[\s\S]{{0,80}}(?:\blichka|\bls\b|\bdm\b|yoz\w*|murojaat|nar[xh]|arzon|[xh]i?zmat|kimga|zakaz|buyurtma|p[ao]rtfoli|\+998|\$))|"
+    rf"(?<!\w)(?:arzon|sifatli|pullik|zakazga|buyurtmaga)\s+(?:\S+\s+){{0,2}}{_SERVICE_NOUN}\s+[qk]i?lam(?:an|iz)(?!\w)|"
+    rf"(?<!\w){_SERVICE_NOUN}\s+(?:arzon|sifatli|tez|pullik|zakazga)\s+[qk]i?lam(?:an|iz)(?!\w)|"
+    rf"(?<!\w){_SERVICE_NOUN}\s+[qk]lam(?:an|iz)(?!\w)|"
+    rf"(?<!\w){_SERVICE_NOUN}\s+[qk]ilam(?:an|iz)\b(?=[\s\S]{{0,80}}(?:\blichka|\bls\b|\bdm\b|yoz\w*|murojaat|nar[xh]|arzon|[xh]i?zmat|kimga|zakaz|buyurtma|p[ao]rtfoli|\+998|\$))|"
     rf"^\s*(?:video\s*)?{_SERVICE_NOUN}\s+[qk]i?laman[\s.!?,]*$|"
     r"p[ao]rtfoli(?:yo|o)\s+(?:beriladi|bor|mavjud|lichkada|lsda)|"
-    rf"p[ao]rtfoli(?:yo|o)\s+uchun\s+[^\n.!?]{{0,35}}?(?:{_OFFER_FOR_YOU}|{_SERVICE_NOUN}\s+[qk]i?l|bepul|tekin\w*|arzon|\d+\s*\$)|"
+    rf"p[ao]rtfoli(?:yo|o)\s+uchun\s+[^\n.!?]{{0,35}}?(?:{_OFFER_FOR_YOU}|{_SERVICE_NOUN}\s+[qk]i?lam(?:an|iz)|bepul|tekin\w*|arzon|\d+\s*\$)|"
     rf"\b\d+\s*(?:\$|usd|ming|so'?m|sum|у\.?е\.?)\s*(?:ga|dan)?\b[^\n.!?]{{0,55}}?\b{_OFFER_FOR_YOU}(?!\w)|"
     rf"(?<!\w){_OFFER_FOR_YOU}\b[^\n.!?]{{0,40}}?\b\d+\s*(?:\$|usd|ming|so'?m|sum|у\.?е\.?)\b|"
-    r"(?:[hx]amkorlik|murojaat|bog'?lanish|alo[qk]a)\s+uchun\s*:?|"
+    r"(?:[hx]amkorlik|murojaat|bog'?lanish|alo[qk]a)\s+uchun\s*:?\s*(?:@|\+998|lichka|\bls\b|\bdm\b|tel|raqam|\d{2})|"
     r"\d+\+?\s*yillik\s+tajriba|"
     r"loyihalar\s+bilan\s+[hx]amkorlik|"
     r"suratga\s+olish\s+va\s+m[ao]ntaj\s+[qk]ilish\s+bilan\s+shug'?ullanaman|"
@@ -267,10 +277,10 @@ VACANCY_PATTERN = re.compile(
 SALES_PATTERN = re.compile(
     r"(?:"
     r"(?<!\w)(?:soti?ladi\w*|soti?lad\b|soti?laman|sotaman|sotamiz|sotuvda|sotyapman|sotvomman|soti?lvotti|sotishga\s+bor|optom|ulgurji|продается|продаётся|продам|продаю|продажа|распродажа)(?!\w)|"
-    r"(?<!\w)(?:akk|akkaunt|account)\s+(?:bor|mavjud|sot\w*|arzon)(?!\w)|"
+    r"(?<!\w)(?:akk|akkaunt|account)\s+(?:sot\w*|arzon)(?!\w)|"
+    r"(?<!\w)(?:akk|akkaunt|account)\s+(?:bor|mavjud)(?!\w)(?=[\s\S]{0,60}(?:sot\w*|arzon|nar[xh]|lichka|\bls\b|\bdm\b|kimga|obunachi|\$|so'?m|ming|\+998))|"
     r"(?<!\w)(?:tayyor|aktiv|obunachili|podpischikli)\s+(?:akk|akkaunt|account|kanal|profil|guruh)(?!\w)|"
-    rf"(?<!\w)kimga\s+(?:[\w'+-]+\s+){{1,4}}{_NEED_WORD}(?!\w)(?!\s+(?:bo'?l?sa|bul?sa))|"
-    rf"(?<!\w)kimga\s+{_NEED_WORD}(?!\w)(?!\s+(?:bo'?l?sa|bul?sa))|"
+    rf"(?<!\w)kimga\s+(?!(?:yoz\w*|murojaat|qilish|berish|tashlash|aytish|kirish|borish|yordam|maslahat|nima\w*|qaysi|qanaqa|qanday|reklama)\b)(?:[\w'+-]+\s+){{1,3}}{_NEED_WORD}(?!\w)(?!\s+(?:bo'?l?sa|bul?sa|edi|ekan))|"
     r"arzon\s+nar[xh](?:da|larda)\b|"
     r"optom\s+nar[xh]|"
     r"nar[xh]\w*\s+(?:kelish\w*|\d[\d\s.,]*(?:so'm|som|sum|ming|\$|usd|у\.е))|"
@@ -810,15 +820,12 @@ def has_sales_ad(text: str | None) -> bool:
 
 
 def extract_all_message_text(message: Message) -> str:
-    """Extracts text, caption, quoted text, and media file names for comprehensive Layer-1 scanning."""
+    """Extracts sender's text, caption, and media file names (excluding quoted text from other users)."""
     parts: list[str] = []
     if message.text:
         parts.append(message.text)
     if message.caption:
         parts.append(message.caption)
-    quote = getattr(message, "quote", None)
-    if quote and getattr(quote, "text", None):
-        parts.append(quote.text)
     for attr in ("video", "document", "animation", "audio"):
         media_obj = getattr(message, attr, None)
         if media_obj:
